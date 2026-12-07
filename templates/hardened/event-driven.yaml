@@ -1,0 +1,496 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Hardened event-driven order flow: authenticated HTTP API -> order Lambda ->
+  custom EventBridge bus -> payment Lambda, inventory queue + Lambda and a
+  notification topic. Customer managed KMS key usable by EventBridge, dead-letter
+  queues, least-privilege roles scoped with SourceArn conditions.
+
+Parameters:
+  LogRetentionDays:
+    Type: Number
+    Default: 365
+    AllowedValues: [365, 400, 545, 731, 1827, 3653]
+
+Resources:
+  # ================================================================ KMS
+  # AWS managed keys (alias/aws/sns, alias/aws/sqs) cannot be used by
+  # EventBridge: their key policy cannot be changed, so delivery fails silently.
+  # This customer managed key grants EventBridge, SNS and CloudWatch Logs.
+  EventsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Encrypts queues, topic, tables, logs and Lambda environment
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: kms:*
+            Resource: '*'
+          - Sid: EventBridgeAndSnsDelivery
+            Effect: Allow
+            Principal: { Service: [events.amazonaws.com, sns.amazonaws.com] }
+            Action: [kms:Decrypt, kms:GenerateDataKey]
+            Resource: '*'
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+          - Sid: CloudWatchLogs
+            Effect: Allow
+            Principal: { Service: !Sub 'logs.${AWS::Region}.amazonaws.com' }
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: '*'
+            Condition:
+              ArnLike:
+                kms:EncryptionContext:aws:logs:arn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*'
+
+  # ================================================================ Data
+  # The original stack had an RDS instance outside any VPC design and never
+  # used by the Lambdas: inventory moves to DynamoDB, like payments.
+  PaymentTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: orderId, AttributeType: S }]
+      KeySchema: [{ AttributeName: orderId, KeyType: HASH }]
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !Ref EventsKey }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      DeletionProtectionEnabled: true
+
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: sku, AttributeType: S }]
+      KeySchema: [{ AttributeName: sku, KeyType: HASH }]
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !Ref EventsKey }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      DeletionProtectionEnabled: true
+
+  # ================================================================ Messaging
+  OrderEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub '${AWS::StackName}-orders'
+
+  # Replay events after a bug fix instead of storing them in an unused bucket.
+  OrderEventArchive:
+    Type: AWS::Events::Archive
+    Properties:
+      SourceArn: !GetAtt OrderEventBus.Arn
+      RetentionDays: 30
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      KmsMasterKeyId: !Ref EventsKey
+      MessageRetentionPeriod: 1209600
+
+  InventoryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      KmsMasterKeyId: !Ref EventsKey
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      KmsMasterKeyId: !Ref EventsKey
+
+  # Only the order rule of this account may write to the queues and topic
+  # (no confused deputy through another account's EventBridge rule).
+  InventoryQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref InventoryQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt InventoryQueue.Arn
+            Condition: { ArnEquals: { aws:SourceArn: !GetAtt OrderCreatedRule.Arn } }
+
+  DeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref DeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt DeadLetterQueue.Arn
+            Condition: { ArnEquals: { aws:SourceArn: !GetAtt OrderCreatedRule.Arn } }
+
+  NotificationTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NotificationTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition: { ArnEquals: { aws:SourceArn: !GetAtt OrderCreatedRule.Arn } }
+
+  # ================================================================ Routing
+  # Only well-formed OrderCreated events from the order service match.
+  OrderCreatedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref OrderEventBus
+      EventPattern:
+        source: [shop.orders]
+        detail-type: [OrderCreated]
+      Targets:
+        - Id: Payment
+          Arn: !GetAtt PaymentFunction.Arn
+          RetryPolicy: { MaximumRetryAttempts: 3, MaximumEventAgeInSeconds: 3600 }
+          DeadLetterConfig: { Arn: !GetAtt DeadLetterQueue.Arn }
+        - Id: Inventory
+          Arn: !GetAtt InventoryQueue.Arn
+          DeadLetterConfig: { Arn: !GetAtt DeadLetterQueue.Arn }
+        - Id: Notification
+          Arn: !Ref NotificationTopic
+          DeadLetterConfig: { Arn: !GetAtt DeadLetterQueue.Arn }
+
+  # ================================================================ IAM (one role per function)
+  OrderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: order
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - { Effect: Allow, Action: events:PutEvents, Resource: !GetAtt OrderEventBus.Arn }
+              - { Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents], Resource: !GetAtt OrderLogGroup.Arn }
+              - { Effect: Allow, Action: [xray:PutTraceSegments, xray:PutTelemetryRecords], Resource: '*' }
+              - { Effect: Allow, Action: kms:Decrypt, Resource: !GetAtt EventsKey.Arn }
+              - { Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt DeadLetterQueue.Arn }
+
+  PaymentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: payment
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - { Effect: Allow, Action: dynamodb:PutItem, Resource: !GetAtt PaymentTable.Arn }
+              - { Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents], Resource: !GetAtt PaymentLogGroup.Arn }
+              - { Effect: Allow, Action: [xray:PutTraceSegments, xray:PutTelemetryRecords], Resource: '*' }
+              - { Effect: Allow, Action: [kms:Decrypt, kms:GenerateDataKey], Resource: !GetAtt EventsKey.Arn }
+              - { Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt DeadLetterQueue.Arn }
+
+  InventoryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: inventory
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - { Effect: Allow, Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes], Resource: !GetAtt InventoryQueue.Arn }
+              - { Effect: Allow, Action: dynamodb:UpdateItem, Resource: !GetAtt InventoryTable.Arn }
+              - { Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents], Resource: !GetAtt InventoryLogGroup.Arn }
+              - { Effect: Allow, Action: [xray:PutTraceSegments, xray:PutTelemetryRecords], Resource: '*' }
+              - { Effect: Allow, Action: [kms:Decrypt, kms:GenerateDataKey], Resource: !GetAtt EventsKey.Arn }
+              - { Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt DeadLetterQueue.Arn }
+
+  NotificationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: notification
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - { Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents], Resource: !GetAtt NotificationLogGroup.Arn }
+              - { Effect: Allow, Action: [xray:PutTraceSegments, xray:PutTelemetryRecords], Resource: '*' }
+              - { Effect: Allow, Action: kms:Decrypt, Resource: !GetAtt EventsKey.Arn }
+              - { Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt DeadLetterQueue.Arn }
+
+  # ================================================================ Logs
+  OrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { RetentionInDays: !Ref LogRetentionDays, KmsKeyId: !GetAtt EventsKey.Arn }
+  PaymentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { RetentionInDays: !Ref LogRetentionDays, KmsKeyId: !GetAtt EventsKey.Arn }
+  InventoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { RetentionInDays: !Ref LogRetentionDays, KmsKeyId: !GetAtt EventsKey.Arn }
+  NotificationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { RetentionInDays: !Ref LogRetentionDays, KmsKeyId: !GetAtt EventsKey.Arn }
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { RetentionInDays: !Ref LogRetentionDays, KmsKeyId: !GetAtt EventsKey.Arn }
+
+  # ================================================================ Functions
+  # No VPC: the functions only call AWS APIs (EventBridge, DynamoDB, SQS) and
+  # have no private resource to reach, so a VPC would only add a NAT dependency.
+  OrderFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - { id: CKV_AWS_117, comment: Calls only AWS public APIs; no private resource to reach. }
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt OrderRole.Arn
+      Timeout: 10
+      ReservedConcurrentExecutions: 20
+      TracingConfig: { Mode: Active }
+      LoggingConfig: { LogGroup: !Ref OrderLogGroup }
+      DeadLetterConfig: { TargetArn: !GetAtt DeadLetterQueue.Arn }
+      KmsKeyArn: !GetAtt EventsKey.Arn
+      Environment:
+        Variables: { EVENT_BUS: !Ref OrderEventBus }
+      Code:
+        ZipFile: |
+          import json, os, uuid
+          import boto3
+
+          events = boto3.client("events")
+          ALLOWED = {"sku", "quantity"}
+
+          def handler(event, context):
+              try:
+                  body = json.loads(event.get("body") or "{}")
+                  if set(body) != ALLOWED or not isinstance(body["quantity"], int) or not 0 < body["quantity"] <= 100:
+                      raise ValueError
+                  sku = str(body["sku"])[:64]
+              except (ValueError, TypeError, KeyError):
+                  return {"statusCode": 400, "body": json.dumps({"error": "expected {sku, quantity 1-100}"})}
+              order = {"orderId": str(uuid.uuid4()), "sku": sku, "quantity": body["quantity"]}
+              result = events.put_events(Entries=[{
+                  "EventBusName": os.environ["EVENT_BUS"],
+                  "Source": "shop.orders",
+                  "DetailType": "OrderCreated",
+                  "Detail": json.dumps(order),
+              }])
+              if result["FailedEntryCount"]:
+                  return {"statusCode": 502, "body": json.dumps({"error": "order not published"})}
+              return {"statusCode": 202, "body": json.dumps(order)}
+
+  PaymentFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - { id: CKV_AWS_117, comment: Calls only AWS public APIs; no private resource to reach. }
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt PaymentRole.Arn
+      Timeout: 10
+      ReservedConcurrentExecutions: 20
+      TracingConfig: { Mode: Active }
+      LoggingConfig: { LogGroup: !Ref PaymentLogGroup }
+      DeadLetterConfig: { TargetArn: !GetAtt DeadLetterQueue.Arn }
+      KmsKeyArn: !GetAtt EventsKey.Arn
+      Environment:
+        Variables: { TABLE: !Ref PaymentTable }
+      Code:
+        ZipFile: |
+          import os
+          import boto3
+          from botocore.exceptions import ClientError
+
+          table = boto3.resource("dynamodb").Table(os.environ["TABLE"])
+
+          def handler(event, context):
+              order = event["detail"]
+              try:
+                  # Idempotent: a retried event never charges twice.
+                  table.put_item(Item={"orderId": order["orderId"], "status": "PAID"},
+                                 ConditionExpression="attribute_not_exists(orderId)")
+              except ClientError as err:
+                  if err.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                      raise
+
+  InventoryFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - { id: CKV_AWS_117, comment: Calls only AWS public APIs; no private resource to reach. }
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt InventoryRole.Arn
+      Timeout: 30
+      ReservedConcurrentExecutions: 10
+      TracingConfig: { Mode: Active }
+      LoggingConfig: { LogGroup: !Ref InventoryLogGroup }
+      DeadLetterConfig: { TargetArn: !GetAtt DeadLetterQueue.Arn }
+      KmsKeyArn: !GetAtt EventsKey.Arn
+      Environment:
+        Variables: { TABLE: !Ref InventoryTable }
+      Code:
+        ZipFile: |
+          import json, os
+          import boto3
+
+          table = boto3.resource("dynamodb").Table(os.environ["TABLE"])
+
+          def handler(event, context):
+              failures = []
+              for record in event["Records"]:
+                  try:
+                      order = json.loads(record["body"])["detail"]
+                      table.update_item(Key={"sku": order["sku"]},
+                                        UpdateExpression="ADD reserved :q",
+                                        ExpressionAttributeValues={":q": order["quantity"]})
+                  except Exception:
+                      failures.append({"itemIdentifier": record["messageId"]})
+              # Only failed messages go back to the queue (then to the DLQ).
+              return {"batchItemFailures": failures}
+
+  NotificationFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - { id: CKV_AWS_117, comment: Calls only AWS public APIs; no private resource to reach. }
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt NotificationRole.Arn
+      Timeout: 10
+      ReservedConcurrentExecutions: 5
+      TracingConfig: { Mode: Active }
+      LoggingConfig: { LogGroup: !Ref NotificationLogGroup }
+      DeadLetterConfig: { TargetArn: !GetAtt DeadLetterQueue.Arn }
+      KmsKeyArn: !GetAtt EventsKey.Arn
+      Code:
+        ZipFile: |
+          import json
+
+          def handler(event, context):
+              for record in event["Records"]:
+                  order = json.loads(record["Sns"]["Message"])["detail"]
+                  print(json.dumps({"notify": order["orderId"]}))
+
+  # ================================================================ Wiring
+  InventoryQueueMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt InventoryQueue.Arn
+      FunctionName: !Ref InventoryFunction
+      BatchSize: 10
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  NotificationSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: lambda
+      Endpoint: !GetAtt NotificationFunction.Arn
+
+  NotificationInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotificationFunction
+      Action: lambda:InvokeFunction
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref NotificationTopic
+
+  PaymentInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PaymentFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt OrderCreatedRule.Arn
+
+  # ================================================================ API
+  # IAM (SigV4) authorization: only signed requests from allowed principals.
+  # Throttling protects the functions and the bill from abuse.
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${AWS::StackName}-orders-api'
+      ProtocolType: HTTP
+
+  OrderIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt OrderFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  CreateOrderRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /orders
+      AuthorizationType: AWS_IAM
+      Target: !Sub 'integrations/${OrderIntegration}'
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings: { ThrottlingBurstLimit: 50, ThrottlingRateLimit: 100 }
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","caller":"$context.identity.caller","route":"$context.routeKey","status":"$context.status","latency":"$context.responseLatency"}'
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OrderFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/POST/orders'
+
+Outputs:
+  OrdersEndpoint:
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/orders'
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
+    Description: Alarm on this queue's depth; every failed delivery lands here.

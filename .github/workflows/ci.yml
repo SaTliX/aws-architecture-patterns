@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+
+      - name: cfn-lint (hardened, blocking)
+        run: cfn-lint templates/hardened/*.yaml
+
+      - name: Checkov (hardened, blocking)
+        run: checkov -d templates/hardened --framework cloudformation --compact
+
+      - name: Lambda unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: Baseline of the original templates (report only)
+        run: |
+          {
+            echo "## Original templates (not deployed, report only)"
+            echo '```'
+            cfn-lint templates/original/*.yaml || true
+            checkov -d templates/original --framework cloudformation --compact --quiet | grep -E "^(Passed|Check:)" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan for committed secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

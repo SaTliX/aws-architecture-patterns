@@ -1,0 +1,313 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Architecture evenementielle AWS securisee (API Gateway, Lambda,
+  EventBridge, SNS, SQS, S3, DynamoDB et RDS)
+
+Parameters:
+  DBUsername:
+    Type: String
+    Default: admin
+
+Resources:
+  # ==========================================
+  # 1. SECURITE : SECRETS MANAGER (Base RDS)
+  # ==========================================
+  InventoryDBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: InventoryDBPassword
+      Description: Mot de passe genere pour la base RDS Inventory
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "admin"}'
+        GenerateStringKey: password
+        PasswordLength: 16
+        ExcludeCharacters: '"@/\'
+
+  # ==========================================
+  # 2. STOCKAGE & MESSAGERIE (AVEC CHIFFREMENT KMS)
+  # ==========================================
+  EventBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub event-storage-${AWS::AccountId}-${AWS::Region}
+      BucketEncryption:
+        # Sécurité: Chiffrement S3
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  PaymentTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: PaymentTable
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        # Sécurité: Chiffrement DynamoDB activé
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: paymentId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: paymentId
+          KeyType: HASH
+
+  InventoryDB:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: inventorydb
+      Engine: mysql
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: '20'
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: '{{resolve:secretsmanager:InventoryDBPassword:SecretString:password}}'
+      StorageEncrypted: true # Sécurité: Chiffrement KMS activé
+      PubliclyAccessible: false # Sécurité: On coupe l'accès public
+      MultiAZ: false
+
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: NotificationTopic
+      KmsMasterKeyId: alias/aws/sns # Sécurité: Chiffrement du topic
+
+  ProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: ProcessingQueue
+      KmsMasterKeyId: alias/aws/sqs # Sécurité: Chiffrement de la file
+
+  OrderEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: OrderEventBus
+
+  # ==========================================
+  # 3. SECURITE IAM : PRINCIPE DU MOINDRE PRIVILEGE
+  # ==========================================
+  # Role pour Order (Droit uniquement de publier des events)
+  OrderLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: PutEventPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt OrderEventBus.Arn
+
+  # Role pour Payment (Droit uniquement sur DynamoDB)
+  PaymentLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt PaymentTable.Arn
+
+  # Roles de base pour les autres Lambdas
+  BasicLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  # ==========================================
+  # 4. COMPUTE : LAMBDA FUNCTIONS
+  # ==========================================
+  OrderFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: OrderService
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt OrderLambdaRole.Arn
+      Timeout: 10
+      Code:
+        ZipFile: |
+          import boto3, json, os
+          events = boto3.client('events')
+          def handler(event, context):
+              events.put_events(Entries=[{
+                  'Source': 'custom.order',
+                  'DetailType': 'OrderCreated',
+                  'Detail': json.dumps({'orderId': '123'})
+              }])
+              return {'statusCode': 200, 'body': 'Order created'}
+
+  NotificationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: NotificationService
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt BasicLambdaRole.Arn
+      Code:
+        ZipFile: |
+          def handler(event, context): return {'message': 'Notification processed'}
+
+  InventoryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: InventoryService
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt BasicLambdaRole.Arn
+      Code:
+        ZipFile: |
+          def handler(event, context): return {'message': 'Inventory updated'}
+
+  PaymentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: PaymentService
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt PaymentLambdaRole.Arn
+      Code:
+        ZipFile: |
+          def handler(event, context): return {'message': 'Payment processed'}
+
+  # ==========================================
+  # 5. ROUTAGE : EVENTBRIDGE RULES & POLICIES
+  # ==========================================
+  NotificationRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref OrderEventBus
+      EventPattern:
+        source:
+          - custom.order
+      Targets:
+        - Arn: !Ref NotificationTopic
+          Id: SNSTarget
+        - Arn: !GetAtt ProcessingQueue.Arn
+          Id: SQSTarget
+        - Arn: !GetAtt NotificationFunction.Arn
+          Id: NotificationLambda
+        - Arn: !GetAtt InventoryFunction.Arn
+          Id: InventoryLambda
+        - Arn: !GetAtt PaymentFunction.Arn
+          Id: PaymentLambda
+
+  # Autorisations EventBridge -> Lambdas
+  PermissionForEventsToInvokeNotification:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotificationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt NotificationRule.Arn
+
+  PermissionForEventsToInvokeInventory:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref InventoryFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt NotificationRule.Arn
+
+  PermissionForEventsToInvokePayment:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PaymentFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt NotificationRule.Arn
+
+  # Autorisation EventBridge -> SQS
+  QueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ProcessingQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ProcessingQueue.Arn
+
+  # Ajout de l'autorisation EventBridge -> SNS
+  TopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref NotificationTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+
+  # ==========================================
+  # 6. API GATEWAY
+  # ==========================================
+  ApiGateway:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: EventApi
+      ProtocolType: HTTP
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ApiGateway
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt OrderFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ApiGateway
+      RouteKey: POST /orders
+      Target: !Sub integrations/${ApiIntegration}
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref ApiGateway
+      StageName: $default
+      AutoDeploy: true
+
+  PermissionForApiGatewayInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OrderFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
